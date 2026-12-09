@@ -1,0 +1,6 @@
+build/
+JUCE/
+*_log.txt
+.vs/
+.vscode/
+.DS_Store

@@ -1,0 +1,49 @@
+# Builds the macOS plugin (AU for Logic + VST3) on a GitHub-hosted Mac.
+# The result is a zip under the run's "Artifacts" section.
+name: Build macOS
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  JUCE_COMMIT: ae9ad0d7bc5f7a96d11c69b23c1560132aadb99a # same JUCE as on Windows (9.0.7)
+
+jobs:
+  macos:
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get JUCE
+        run: |
+          git init JUCE
+          git -C JUCE remote add origin https://github.com/juce-framework/JUCE.git
+          git -C JUCE fetch --depth 1 origin "$JUCE_COMMIT"
+          git -C JUCE checkout FETCH_HEAD
+
+      - name: Configure (Intel + Apple Silicon)
+        run: >
+          cmake -B build -G Xcode
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build
+        run: cmake --build build --config Release --target ReverseReverb_AU ReverseReverb_VST3 -- -quiet
+
+      - name: Package
+        run: |
+          mkdir -p "out/Reverse Reverb"
+          cp -R "build/ReverseReverb_artefacts/Release/AU/Reverse Reverb.component" "out/Reverse Reverb/"
+          cp -R "build/ReverseReverb_artefacts/Release/VST3/Reverse Reverb.vst3"    "out/Reverse Reverb/"
+          codesign --force --deep --sign - "out/Reverse Reverb/Reverse Reverb.component"
+          codesign --force --deep --sign - "out/Reverse Reverb/Reverse Reverb.vst3"
+          cp mac/KURULUM.txt "out/Reverse Reverb/"
+          cd out && zip -r -y ../ReverseReverb-mac.zip "Reverse Reverb"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReverseReverb-mac
+          path: ReverseReverb-mac.zip

@@ -1,0 +1,51 @@
+REVERSE REVERB - Mac / Logic Pro kurulumu
+==========================================
+
+Bu klasorde iki dosya var:
+  - Reverse Reverb.component  -> Logic Pro icin (Audio Unit)
+  - Reverse Reverb.vst3       -> Ableton, Reaper, FL Studio (Mac) vb. icin
+
+1) Logic Pro'yu kapat.
+
+2) Finder'da ust menuden:  Git  ->  Klasore Git...   (Shift + Cmd + G)
+   Su yolu yapistir ve Enter'a bas:
+
+       /Library/Audio/Plug-Ins/Components
+
+   "Reverse Reverb.component" dosyasini bu klasore surukle.
+   (Sifre sorarsa Mac sifreni gir.)
+
+   VST3 kullanan bir program icin: "Reverse Reverb.vst3" dosyasini
+       /Library/Audio/Plug-Ins/VST3
+   klasorune surukle.
+
+3) Terminal'i ac (Cmd + Bosluk, "Terminal" yaz) ve su satiri yapistir:
+
+       sudo xattr -cr "/Library/Audio/Plug-Ins/Components/Reverse Reverb.component"
+
+   Enter'a bas, Mac sifreni yaz (yazarken ekranda gorunmez, normal) ve Enter.
+   Bu, macOS'un "internetten indirilen imzasiz dosya" engelini kaldirir.
+
+   VST3'u de kopyaladiysan bunu da calistir:
+
+       sudo xattr -cr "/Library/Audio/Plug-Ins/VST3/Reverse Reverb.vst3"
+
+4) Logic Pro'yu ac. Plugin'i vokal kanalina ekle:
+       Audio FX  ->  Audio Units  ->  Efe Audio  ->  Reverse Reverb
+
+   Listede yoksa: Logic Pro -> Ayarlar -> Plug-in Yoneticisi'nden
+   "Reverse Reverb"u bul ve "Yeniden tara ve etkinlestir"e tikla.
+
+
+KULLANIM
+--------
+1. "Kayit"a bas, Logic'te vokalin oldugu kismi cal.
+2. Durdur. Dalga formunda vokalin BASINI fareyle surukleyerek sec
+   (istedigin kadar bolge secebilirsin).
+3. Knob'lari ayarla (Length = swell uzunlugu, Tone = parlaklik, Level = ses)
+   ve "OK"e bas. Her vokalin onunde ters reverb swell'i olusur.
+4. Logic'te cal: swell'ler plugin'den otomatik calar.
+   Ya da "Hepsi" dugmesine tiklayip cikan WAV dosyasini sarkinin EN BASINA koy
+   (o zaman "Plugin swell'leri calsin"i kapat, yoksa iki kez duyulur).
+
+Ipucu: Cetvele tiklarsan plugin o noktadan kendi icinde calar (Logic dururken).
