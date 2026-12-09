@@ -364,6 +364,10 @@ void WaveformView::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
+    // Clicking empty space deselects: the knobs then set the defaults for new regions.
+    if (hit < 0)
+        proc.selectRegion (-1);
+
     // Start a new selection (Alt forces a new one even on top of an existing region).
     if (! proc.isRecording() && proc.getCaptureStart() >= 0)
     {

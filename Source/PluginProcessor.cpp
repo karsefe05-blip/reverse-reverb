@@ -271,7 +271,119 @@ void ReverseReverbProcessor::setRecording (bool shouldRecord)
 
     captureLength = 0;
     captureStart = -1; // set by the first block played while recording
+    captureSampleRate = getWorkingSampleRate();
+
+    {
+        const juce::ScopedLock sl (captureCacheLock);
+        captureCacheValid = false;
+        captureCache.reset();
+    }
+
     recording = true;
+}
+
+//==============================================================================
+juce::MemoryBlock ReverseReverbProcessor::getEncodedCapture()
+{
+    const juce::ScopedLock sl (captureCacheLock);
+
+    if (captureCacheValid)
+        return captureCache;
+
+    const auto len = captureLength.load();
+    if (captureStart.load() < 0 || len <= 0 || captureSampleRate <= 0.0)
+        return {};
+
+    // While the host is playing a recording is still being written: don't save a half-state.
+    const bool stillRecording = recording.load();
+    if (stillRecording && hostPlaying.load())
+        return {};
+
+    const auto flacData = encodeFlac (captureBuffer, (int) len, captureSampleRate);
+    if (flacData.isEmpty())
+        return {};
+
+    if (! stillRecording) // only cache a finished recording
+    {
+        captureCache = flacData;
+        captureCacheValid = true;
+    }
+    return flacData;
+}
+
+juce::MemoryBlock ReverseReverbProcessor::encodeFlac (const juce::AudioBuffer<float>& audio, int numSamples, double sampleRate)
+{
+    juce::MemoryBlock data;
+    {
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::MemoryOutputStream> (data, false);
+        juce::FlacAudioFormat flac;
+        auto writer = flac.createWriterFor (stream, juce::AudioFormatWriterOptions{}
+                                                        .withSampleRate (sampleRate)
+                                                        .withNumChannels (2)
+                                                        .withBitsPerSample (24));
+        if (writer == nullptr)
+            return {};
+
+        writer->writeFromAudioSampleBuffer (audio, 0, numSamples);
+    } // writer + stream flushed here
+    return data;
+}
+
+bool ReverseReverbProcessor::decodeFlac (const juce::MemoryBlock& data, juce::AudioBuffer<float>& dest, int maxSamples, int& numRead)
+{
+    juce::FlacAudioFormat flac;
+    std::unique_ptr<juce::AudioFormatReader> reader (flac.createReaderFor (new juce::MemoryInputStream (data, false), true));
+    if (reader == nullptr)
+        return false;
+
+    numRead = (int) juce::jmin<juce::int64> (reader->lengthInSamples, maxSamples);
+    if (dest.getNumChannels() != 2 || dest.getNumSamples() < numRead)
+        dest.setSize (2, numRead);
+    dest.clear();
+    return reader->read (&dest, 0, numRead, 0, true, true);
+}
+
+void ReverseReverbProcessor::loadEncodedCapture (const juce::MemoryBlock& flacData, juce::int64 start, double sampleRate)
+{
+    if (sampleRate <= 0.0)
+        return;
+
+    previewing = false;
+    recording = false;
+
+    const int capacity = (int) (maxCaptureSeconds * sampleRate);
+    if (captureBuffer.getNumSamples() != capacity || captureBuffer.getNumChannels() != 2)
+        captureBuffer.setSize (2, capacity);
+
+    int len = 0;
+    if (! decodeFlac (flacData, captureBuffer, capacity, len))
+    {
+        captureLength = 0;
+        captureStart = -1;
+        return;
+    }
+
+    // Rebuild the waveform overview.
+    numPeakBins = capacity / peakBinSize + 1;
+    capturePeaks.reset (new std::atomic<float>[(size_t) numPeakBins]);
+    for (int b = 0; b < numPeakBins; ++b)
+    {
+        const int from = b * peakBinSize;
+        const int count = juce::jmin (peakBinSize, len - from);
+        float peak = 0.0f;
+        if (count > 0)
+            for (int ch = 0; ch < 2; ++ch)
+                peak = juce::jmax (peak, captureBuffer.getMagnitude (ch, from, count));
+        capturePeaks[(size_t) b].store (peak);
+    }
+
+    captureSampleRate = sampleRate;
+    captureLength = len;
+    captureStart = start;
+
+    const juce::ScopedLock sl (captureCacheLock);
+    captureCache = flacData;
+    captureCacheValid = true;
 }
 
 float ReverseReverbProcessor::getCapturePeak (int bin) const
@@ -284,8 +396,58 @@ float ReverseReverbProcessor::getCapturePeak (int bin) const
 //==============================================================================
 void ReverseReverbProcessor::selectRegion (int index)
 {
+    std::optional<SwellRegion::Settings> settings;
+    {
+        const juce::ScopedLock sl (regionLock);
+        selectedRegion = juce::isPositiveAndBelow (index, (int) regions.size()) ? index : -1;
+        if (selectedRegion >= 0)
+            settings = regions[(size_t) selectedRegion].settings;
+    }
+
+    // The knobs jump to the selected region's own settings.
+    if (settings)
+        setKnobs (*settings);
+}
+
+SwellRegion::Settings ReverseReverbProcessor::getKnobSettings() const
+{
+    return { lengthParam->load(), toneParam->load(), levelParam->load() };
+}
+
+void ReverseReverbProcessor::setKnobs (const SwellRegion::Settings& s)
+{
+    auto set = [this] (const juce::String& id, float value)
+    {
+        if (auto* p = apvts.getParameter (id))
+            p->setValueNotifyingHost (p->convertTo0to1 (value));
+    };
+
+    set (ParamIDs::length, s.length);
+    set (ParamIDs::tone, s.tone);
+    set (ParamIDs::level, s.level);
+}
+
+void ReverseReverbProcessor::applyKnobsToSelected()
+{
+    const auto k = getKnobSettings();
     const juce::ScopedLock sl (regionLock);
-    selectedRegion = juce::isPositiveAndBelow (index, (int) regions.size()) ? index : -1;
+
+    if (! juce::isPositiveAndBelow (selectedRegion, (int) regions.size()))
+        return;
+
+    // Tolerances: parameter values are quantised, don't flag tiny rounding as a change.
+    auto& s = regions[(size_t) selectedRegion].settings;
+    if (std::abs (s.length - k.length) > 0.005f) s.length = k.length;
+    if (std::abs (s.tone   - k.tone)   > 0.5f)   s.tone   = k.tone;
+    if (std::abs (s.level  - k.level)  > 0.05f)  s.level  = k.level;
+}
+
+void ReverseReverbProcessor::applyKnobsToAll()
+{
+    const auto k = getKnobSettings();
+    const juce::ScopedLock sl (regionLock);
+    for (auto& r : regions)
+        r.settings = k;
 }
 
 void ReverseReverbProcessor::addRegion (juce::int64 a, juce::int64 b)
@@ -310,6 +472,7 @@ void ReverseReverbProcessor::addRegion (juce::int64 a, juce::int64 b)
     r.start = a;
     r.end = b;
     r.sampleRate = sr;
+    r.settings = getKnobSettings(); // new regions start from the current knobs
 
     // Only the first maxLength seconds of the vocal can affect the swell.
     const int count = (int) juce::jmin<juce::int64> (b - a, (juce::int64) std::ceil (maxLengthSeconds * sr) + 1);
@@ -348,32 +511,21 @@ void ReverseReverbProcessor::clearRegions()
 //==============================================================================
 void ReverseReverbProcessor::renderAll()
 {
-    const float lengthSec = lengthParam->load();
-    const float tone      = toneParam->load();
-    const float levelDb   = levelParam->load();
-    const float gain      = juce::Decibels::decibelsToGain (levelDb);
-
     {
         const juce::ScopedLock sl (regionLock);
 
-        double tailRate = -1.0;
-        juce::AudioBuffer<float> tail;
-
         for (auto& r : regions)
         {
-            if (r.sampleRate != tailRate)
-            {
-                tail = SwellRenderer::makeReverbTail (r.sampleRate, (int) std::round (lengthSec * r.sampleRate), tone);
-                tailRate = r.sampleRate;
-            }
+            if (! r.needsRender())
+                continue; // unchanged regions keep their swell
 
-            r.swell = SwellRenderer::renderPreverb (r.vocal, tail, r.sampleRate, gain);
+            const auto& s = r.settings;
+            const auto tail = SwellRenderer::makeReverbTail (r.sampleRate, (int) std::round (s.length * r.sampleRate), s.tone);
+
+            r.swell = SwellRenderer::renderPreverb (r.vocal, tail, r.sampleRate, juce::Decibels::decibelsToGain (s.level));
             r.swellStart = r.start - r.swell.getNumSamples();
+            r.rendered = s;
         }
-
-        renderedLength = lengthSec;
-        renderedTone   = tone;
-        renderedLevel  = levelDb;
     }
 
     rebuildPlaybackSet();
@@ -382,17 +534,7 @@ void ReverseReverbProcessor::renderAll()
 bool ReverseReverbProcessor::needsRender() const
 {
     const juce::ScopedLock sl (regionLock);
-
-    if (regions.empty())
-        return false;
-
-    for (const auto& r : regions)
-        if (r.swell.getNumSamples() == 0)
-            return true;
-
-    return std::abs (renderedLength - lengthParam->load()) > 1.0e-4f
-        || std::abs (renderedTone   - toneParam->load())   > 0.5f
-        || std::abs (renderedLevel  - levelParam->load())  > 0.01f;
+    return std::any_of (regions.begin(), regions.end(), [] (const SwellRegion& r) { return r.needsRender(); });
 }
 
 void ReverseReverbProcessor::rebuildPlaybackSet()
@@ -503,8 +645,8 @@ juce::File ReverseReverbProcessor::exportAllFromSongStart()
 }
 
 //==============================================================================
-// Saved with the FL Studio project: knob values + every selection (its vocal snippet),
-// so the swells come back when the project is reopened. The long recording is not saved.
+// Saved with the DAW project: knob values, every selection (vocal snippet + its own settings)
+// and the whole recording as FLAC, so everything comes back when the project is reopened.
 void ReverseReverbProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
@@ -515,23 +657,29 @@ void ReverseReverbProcessor::getStateInformation (juce::MemoryBlock& destData)
 
         for (const auto& r : regions)
         {
-            const int count = r.vocal.getNumSamples();
-            juce::MemoryBlock audio ((size_t) count * 2 * sizeof (float));
-            auto* dest = static_cast<float*> (audio.getData());
-            for (int ch = 0; ch < 2; ++ch)
-                std::copy (r.vocal.getReadPointer (ch), r.vocal.getReadPointer (ch) + count, dest + ch * count);
-
             juce::ValueTree t ("Region");
             t.setProperty ("start", r.start, nullptr);
             t.setProperty ("end", r.end, nullptr);
             t.setProperty ("sampleRate", r.sampleRate, nullptr);
-            t.setProperty ("numSamples", count, nullptr);
-            t.setProperty ("vocal", audio, nullptr);
+            t.setProperty ("vocalFlac", encodeFlac (r.vocal, r.vocal.getNumSamples(), r.sampleRate), nullptr);
+            t.setProperty ("length", r.settings.length, nullptr);
+            t.setProperty ("tone", r.settings.tone, nullptr);
+            t.setProperty ("level", r.settings.level, nullptr);
             regionsTree.appendChild (t, nullptr);
         }
     }
 
     state.appendChild (regionsTree, nullptr);
+
+    const auto flac = getEncodedCapture();
+    if (flac.getSize() > 0)
+    {
+        juce::ValueTree capture ("Capture");
+        capture.setProperty ("start", captureStart.load(), nullptr);
+        capture.setProperty ("sampleRate", captureSampleRate, nullptr);
+        capture.setProperty ("flac", flac, nullptr);
+        state.appendChild (capture, nullptr);
+    }
 
     juce::MemoryOutputStream out (destData, false);
     state.writeToStream (out);
@@ -544,8 +692,14 @@ void ReverseReverbProcessor::setStateInformation (const void* data, int sizeInBy
         return;
 
     auto regionsTree = tree.getChildWithName ("Regions");
+    auto captureTree = tree.getChildWithName ("Capture");
     tree.removeChild (regionsTree, nullptr);
+    tree.removeChild (captureTree, nullptr);
     apvts.replaceState (tree);
+
+    if (captureTree.isValid())
+        if (const auto* flac = captureTree["flac"].getBinaryData())
+            loadEncodedCapture (*flac, (juce::int64) captureTree["start"], (double) captureTree["sampleRate"]);
 
     {
         const juce::ScopedLock sl (regionLock);
@@ -554,20 +708,36 @@ void ReverseReverbProcessor::setStateInformation (const void* data, int sizeInBy
 
         for (const auto& t : regionsTree)
         {
-            const int count = t["numSamples"];
-            const auto* audio = t["vocal"].getBinaryData();
-            if (count <= 0 || audio == nullptr || audio->getSize() < (size_t) count * 2 * sizeof (float))
-                continue;
-
             SwellRegion r;
             r.start = (juce::int64) t["start"];
             r.end = (juce::int64) t["end"];
             r.sampleRate = t["sampleRate"];
-            r.vocal.setSize (2, count);
+            r.settings.length = t.getProperty ("length", r.settings.length);
+            r.settings.tone   = t.getProperty ("tone",   r.settings.tone);
+            r.settings.level  = t.getProperty ("level",  r.settings.level);
 
-            const auto* src = static_cast<const float*> (audio->getData());
-            for (int ch = 0; ch < 2; ++ch)
-                r.vocal.copyFrom (ch, 0, src + ch * count, count);
+            const int maxSamples = (int) std::ceil (maxLengthSeconds * juce::jmax (1.0, r.sampleRate)) + 1;
+
+            if (const auto* flac = t["vocalFlac"].getBinaryData())
+            {
+                int count = 0;
+                if (! decodeFlac (*flac, r.vocal, maxSamples, count) || count <= 0)
+                    continue;
+                r.vocal.setSize (2, count, true);
+            }
+            else if (const auto* raw = t["vocal"].getBinaryData()) // projects saved by older versions
+            {
+                const int count = t["numSamples"];
+                if (count <= 0 || raw->getSize() < (size_t) count * 2 * sizeof (float))
+                    continue;
+
+                r.vocal.setSize (2, count);
+                const auto* src = static_cast<const float*> (raw->getData());
+                for (int ch = 0; ch < 2; ++ch)
+                    r.vocal.copyFrom (ch, 0, src + ch * count, count);
+            }
+            else
+                continue;
 
             regions.push_back (std::move (r));
         }

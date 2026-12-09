@@ -58,7 +58,8 @@ private:
     WaveformView waveform;
     StatusPill status;
     juce::Label hintLabel;
-    juce::TextButton recButton, previewButton, okButton, deleteButton, clearButton;
+    juce::TextButton recButton, previewButton, okButton, deleteButton, clearButton, applyAllButton;
+    juce::String swellCardTitle { "SWELL" };
     juce::ToggleButton playToggle;
     DragFileButton dragSelectedButton, dragAllButton;
     std::array<Knob, 3> knobs;

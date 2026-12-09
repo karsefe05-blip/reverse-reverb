@@ -87,7 +87,7 @@ ReverseReverbEditor::ReverseReverbEditor (ReverseReverbProcessor& p)
     hintLabel.setFont (Theme::font (12.0f));
     addAndMakeVisible (hintLabel);
 
-    for (auto* b : { &recButton, &previewButton, &okButton, &deleteButton, &clearButton,
+    for (auto* b : { &recButton, &previewButton, &okButton, &deleteButton, &clearButton, &applyAllButton,
                      static_cast<juce::TextButton*> (&dragSelectedButton), static_cast<juce::TextButton*> (&dragAllButton) })
         addAndMakeVisible (*b);
 
@@ -130,6 +130,10 @@ ReverseReverbEditor::ReverseReverbEditor (ReverseReverbProcessor& p)
 
     clearButton.setButtonText (tr ("Hepsini Sil"));
     clearButton.onClick = [this] { reverbProcessor.clearRegions(); };
+
+    applyAllButton.setButtonText (tr ("Tümüne uygula"));
+    applyAllButton.setTooltip (tr ("Bu knob ayarlarını bütün bölgelere kopyalar"));
+    applyAllButton.onClick = [this] { reverbProcessor.applyKnobsToAll(); };
 
     dragSelectedButton.setButtonText (tr ("⇲  Seçili Swell"));
     dragSelectedButton.makeFile = [this] { return reverbProcessor.exportRegion (reverbProcessor.getSelectedRegion()); };
@@ -194,6 +198,9 @@ void ReverseReverbEditor::exportAndReveal (bool all)
 //==============================================================================
 void ReverseReverbEditor::timerCallback()
 {
+    // Knob moves go into the selected region (if any).
+    reverbProcessor.applyKnobsToSelected();
+
     const bool rec = reverbProcessor.isRecording();
     const bool previewing = reverbProcessor.isPreviewing();
     const double sr = reverbProcessor.getWorkingSampleRate();
@@ -251,6 +258,17 @@ void ReverseReverbEditor::timerCallback()
 
     deleteButton.setEnabled (hasSelection);
     clearButton.setEnabled (numRegions > 0);
+    applyAllButton.setEnabled (numRegions > 1 || (numRegions == 1 && ! hasSelection));
+
+    // Card title says what the knobs are editing.
+    const auto title = hasSelection
+        ? tr ("SWELL  ·  BÖLGE ") + juce::String (reverbProcessor.getSelectedRegion() + 1)
+        : tr ("SWELL  ·  YENİ BÖLGELER İÇİN");
+    if (title != swellCardTitle)
+    {
+        swellCardTitle = title;
+        repaint (swellCard);
+    }
     dragSelectedButton.setEnabled (selectedRendered);
     dragAllButton.setEnabled (numRendered > 0);
 
@@ -303,7 +321,7 @@ void ReverseReverbEditor::paint (juce::Graphics& g)
     g.drawText (tr ("vokal öncesi ters reverb tasarlayıcı"), 66, 37, 240, 16, juce::Justification::centredLeft);
 
     // Cards.
-    Theme::drawCard (g, swellCard, "SWELL");
+    Theme::drawCard (g, swellCard, swellCardTitle);
     Theme::drawCard (g, actionCard, tr ("İŞLEMLER  ·  FL'E AKTAR"));
 }
 
@@ -328,6 +346,8 @@ void ReverseReverbEditor::resized()
     actionCard = bottom;
 
     {
+        applyAllButton.setBounds (swellCard.getRight() - 14 - 104, swellCard.getY() + 8, 104, 22);
+
         auto inner = swellCard.reduced (14, 10);
         inner.removeFromTop (20);
         const int kw = inner.getWidth() / (int) knobs.size();

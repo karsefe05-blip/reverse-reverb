@@ -13,6 +13,16 @@ struct SwellRegion
     juce::AudioBuffer<float> vocal;     // copy of the first part of the selection (stereo)
     juce::AudioBuffer<float> swell;     // rendered swell (stereo); empty = not rendered yet
     juce::int64 swellStart = 0;         // where the swell begins; it ends at `start`
+
+    // This region's own settings, and the ones its current swell was rendered with.
+    struct Settings
+    {
+        float length = 1.5f, tone = 6000.0f, level = -3.0f;
+        bool operator== (const Settings&) const = default;
+    };
+    Settings settings, rendered { -1.0f, -1.0f, -1000.0f };
+
+    bool needsRender() const { return swell.getNumSamples() == 0 || ! (settings == rendered); }
 };
 
 // Workflow:
@@ -90,8 +100,13 @@ public:
     void removeRegion (int index);
     void clearRegions();
 
-    void renderAll();          // the "OK" button
+    void renderAll();          // the "OK" button: renders every region whose settings changed
     bool needsRender() const;
+
+    // Knobs <-> regions. With a region selected the knobs edit that region only;
+    // with nothing selected they set the defaults for new regions.
+    void applyKnobsToSelected();   // call regularly (editor timer)
+    void applyKnobsToAll();
 
     // WAV export (to Documents\Reverse Reverb Exports). Return a non-existent File on failure.
     juce::File exportRegion (int index);
@@ -104,6 +119,17 @@ private:
     void renderPreview (juce::AudioBuffer<float>&, int numSamples, int numOut);
     static juce::File getExportFolder();
     static bool writeWav (const juce::File&, const juce::AudioBuffer<float>&, double sampleRate);
+
+    SwellRegion::Settings getKnobSettings() const;
+    void setKnobs (const SwellRegion::Settings&);
+
+    // Lossless 24-bit FLAC, used for everything saved in the project.
+    static juce::MemoryBlock encodeFlac (const juce::AudioBuffer<float>&, int numSamples, double sampleRate);
+    static bool decodeFlac (const juce::MemoryBlock&, juce::AudioBuffer<float>& dest, int maxSamples, int& numRead);
+
+    // Recording <-> project (FLAC, cached so saving stays fast).
+    juce::MemoryBlock getEncodedCapture();
+    void loadEncodedCapture (const juce::MemoryBlock& flac, juce::int64 start, double sampleRate);
 
     std::atomic<float>* lengthParam = nullptr;
     std::atomic<float>* toneParam   = nullptr;
@@ -131,7 +157,11 @@ private:
     juce::CriticalSection regionLock;
     std::vector<SwellRegion> regions;
     int selectedRegion = -1;
-    float renderedLength = -1.0f, renderedTone = -1.0f, renderedLevel = -1000.0f;
+
+    juce::CriticalSection captureCacheLock;
+    juce::MemoryBlock captureCache;    // FLAC of the current recording
+    bool captureCacheValid = false;
+    double captureSampleRate = 0.0;
 
     // --- what the audio thread plays; swapped under a spin lock, freed on the message thread ---
     struct PlaybackSwell
